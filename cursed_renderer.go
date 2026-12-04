@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/charmbracelet/colorprofile"
 	uv "github.com/charmbracelet/ultraviolet"
@@ -16,26 +17,27 @@ import (
 )
 
 type cursedRenderer struct {
-	w             io.Writer
-	buf           bytes.Buffer // updates buffer to be flushed to [w]
-	scr           *uv.TerminalRenderer
-	cellbuf       uv.ScreenBuffer
-	lastView      *View
-	env           []string
-	term          string // the terminal type $TERM
-	width, height int
-	mu            sync.Mutex
-	profile       colorprofile.Profile
-	logger        uv.Logger
-	view          View
-	hardTabs      bool // whether to use hard tabs to optimize cursor movements
-	backspace     bool // whether to use backspace to optimize cursor movements
-	mapnl         bool
-	syncdUpdates  bool // whether to use synchronized output mode for updates
-	starting      bool // indicates whether the renderer is starting after being stopped
-	pendingErase  bool // an scr.Erase() is pending and hasn't been drained by flush yet
-	viewStale     bool // a resize occurred and we are waiting for render() to supply the new View
-	noInput       bool // whether input is disabled, in which case keyboard enhancement queries are pointless
+	w              io.Writer
+	buf            bytes.Buffer // updates buffer to be flushed to [w]
+	scr            *uv.TerminalRenderer
+	cellbuf        uv.ScreenBuffer
+	lastView       *View
+	presentedInput *atomic.Pointer[uv.InputCapture]
+	env            []string
+	term           string // the terminal type $TERM
+	width, height  int
+	mu             sync.Mutex
+	profile        colorprofile.Profile
+	logger         uv.Logger
+	view           View
+	hardTabs       bool // whether to use hard tabs to optimize cursor movements
+	backspace      bool // whether to use backspace to optimize cursor movements
+	mapnl          bool
+	syncdUpdates   bool // whether to use synchronized output mode for updates
+	starting       bool // indicates whether the renderer is starting after being stopped
+	pendingErase   bool // an scr.Erase() is pending and hasn't been drained by flush yet
+	viewStale      bool // a resize occurred and we are waiting for render() to supply the new View
+	noInput        bool // whether input is disabled, in which case keyboard enhancement queries are pointless
 }
 
 var _ renderer = &cursedRenderer{}
@@ -101,6 +103,8 @@ func (s *cursedRenderer) setOptimizations(hardTabs, backspace, mapnl bool) {
 func (s *cursedRenderer) start() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	s.clearPresentedInput()
 
 	// Mark that we're starting. This is used to restore some state when
 	// starting the renderer again after it was stopped.
@@ -181,6 +185,8 @@ func (s *cursedRenderer) start() {
 func (s *cursedRenderer) close() (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	s.clearPresentedInput()
 
 	// Exit the altScreen and show cursor before closing. It's important that
 	// we don't change the [cursedRenderer] altScreen and cursorHidden states
@@ -342,7 +348,11 @@ func (s *cursedRenderer) flush(closing bool) (bool, error) {
 	held := frameArea
 	held.Max.Y = min(held.Max.Y, s.height)
 	if !s.starting && !closing && !s.pendingErase && s.lastView != nil && viewEquals(s.lastView, &view) && held == s.cellbuf.Bounds() {
-		// No changes, nothing to do.
+		// A binding-only change doesn't need a terminal write; the mouse geometry is unchanged.
+		if s.presentedInput != nil && s.lastView.KeyBinding != view.KeyBinding {
+			view.OnMouse = s.lastView.OnMouse
+			s.publishInput(&view)
+		}
 		return false, nil
 	}
 
@@ -560,6 +570,7 @@ func (s *cursedRenderer) flush(closing bool) (bool, error) {
 	}
 
 	if err := s.scr.Flush(); err != nil {
+		s.clearPresentedInput()
 		return true, fmt.Errorf("bubbletea: error flushing screen writer: %w", err)
 	}
 
@@ -643,17 +654,46 @@ func (s *cursedRenderer) flush(closing bool) (bool, error) {
 
 	// If our updates flush buffer has content, write it to the output writer.
 	if buf.Len() > 0 {
+		if s.presentedInput != nil {
+			if !closing && s.lastView != nil && s.lastView.KeyBinding == view.KeyBinding && s.presentedInput.Load() != nil {
+				// Keys with unchanged context still work mid-write; the click geometry is unresolved.
+				view.inputDuringWrite.Value = view.KeyBinding
+				s.presentedInput.Store(&view.inputDuringWrite)
+			} else {
+				s.clearPresentedInput()
+			}
+		}
 		if s.logger != nil {
 			s.logger.Printf("output: %q", buf.String())
 		}
 		if _, err := io.Copy(s.w, &buf); err != nil {
+			s.clearPresentedInput()
 			return true, fmt.Errorf("bubbletea: error flushing update to the writer: %w", err)
 		}
 	}
 
-	s.lastView = &view
+	if closing {
+		s.lastView = &view
+		s.clearPresentedInput()
+	} else {
+		s.publishInput(&view)
+	}
 
 	return true, nil
+}
+
+func (s *cursedRenderer) publishInput(view *View) {
+	s.lastView = view
+	if s.presentedInput != nil {
+		view.inputCapture.Value = view
+		s.presentedInput.Store(&view.inputCapture)
+	}
+}
+
+func (s *cursedRenderer) clearPresentedInput() {
+	if s.presentedInput != nil {
+		s.presentedInput.Store(nil)
+	}
 }
 
 // render implements renderer.

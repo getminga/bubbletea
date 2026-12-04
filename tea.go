@@ -125,6 +125,12 @@ type View struct {
 	//  ```
 	OnMouse func(msg MouseMsg) Cmd
 
+	// KeyBinding is optional typed input context for this view. WithPresentedInput captures it only after this view is successfully presented.
+	KeyBinding *KeyBinding
+
+	inputCapture     uv.InputCapture
+	inputDuringWrite uv.InputCapture
+
 	// Cursor represents the cursor position, style, and visibility on the
 	// screen. When not nil, the cursor will be shown at the specified
 	// position.
@@ -493,6 +499,8 @@ type Program struct {
 	//	}
 	filter func(Model, Msg) Msg
 
+	presentedInput *atomic.Pointer[uv.InputCapture]
+
 	// fps sets a custom maximum fps at which the renderer should run. If less
 	// than 1, the default value of 60 will be used. If over 120, the fps will
 	// be capped at 120.
@@ -781,6 +789,10 @@ func (p *Program) eventLoop(model Model, cmds chan Cmd) (Model, error) {
 			return model, err
 
 		case msg := <-p.msgs:
+			captured, fromTerminal := msg.(uv.CapturedInput)
+			if fromTerminal {
+				msg = captured.Event
+			}
 			msg = p.translateInputEvent(msg)
 
 			if size, ok := msg.(WindowSizeMsg); ok && !isPlausibleWindowSize(size.Width, size.Height) {
@@ -790,6 +802,9 @@ func (p *Program) eventLoop(model Model, cmds chan Cmd) (Model, error) {
 			// Filter messages.
 			if p.filter != nil {
 				msg = p.filter(model, msg)
+			}
+			if key, ok := msg.(KeyPressMsg); fromTerminal && ok {
+				msg = bindCapturedKey(captured.Capture, key)
 			}
 			if msg == nil {
 				continue
@@ -833,6 +848,16 @@ func (p *Program) eventLoop(model Model, cmds chan Cmd) (Model, error) {
 				}
 
 			case MouseMsg:
+				if click, ok := msg.(MouseClickMsg); fromTerminal && ok {
+					cmd, resolved := clickCapturedView(captured.Capture, click)
+					if !resolved {
+						continue
+					}
+					if cmd != nil {
+						go p.Send(cmd())
+					}
+					break
+				}
 				switch msg.(type) {
 				case MouseClickMsg, MouseReleaseMsg, MouseWheelMsg, MouseMotionMsg:
 					// Only send mouse messages to the renderer if they are an
@@ -1155,6 +1180,7 @@ func (p *Program) Run() (returnModel Model, returnErr error) {
 				p.width,
 				p.height,
 			)
+			r.presentedInput = p.presentedInput
 			r.setLogger(p.logger)
 			r.setNoInput(p.disableInput)
 			// XXX: This breaks many things especially when we want the output
@@ -1561,8 +1587,14 @@ func (p *Program) startRenderer() {
 					realign = false
 					ticker.Reset(framerate)
 				}
-				_ = p.flush()
-				if drew, _ := p.renderer.flush(false); drew {
+				if p.stopAfterPresentationFailure(p.flush()) {
+					return
+				}
+				drew, err := p.renderer.flush(false)
+				if p.stopAfterPresentationFailure(err) {
+					return
+				}
+				if drew {
 					idle = 0
 				} else if idle++; idle >= idleFrames {
 					// Nothing is changing. Stop waking up every frame until

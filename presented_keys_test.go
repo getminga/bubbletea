@@ -1,0 +1,202 @@
+package tea
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"os"
+	"testing"
+	"time"
+)
+
+func TestPresentedInputKeepsTheKeyViewFromInputAcquisition(t *testing.T) {
+	r1, r2 := NewView("Same visible request"), NewView("Same visible request")
+	r1.KeyBinding = NewKeyBinding(func(key KeyPressMsg) Msg { return presentedTestKey{offer: 1, text: key.String()} })
+	r2.KeyBinding = NewKeyBinding(func(key KeyPressMsg) Msg { return presentedTestKey{offer: 2, text: key.String()} })
+	testQueuedPresentedInput(t, r1, r2, "y", "y", false)
+}
+
+func TestPresentedInputKeepsTheClickViewFromInputAcquisition(t *testing.T) {
+	r1, r2 := NewView("First target"), NewView("Other target at same position")
+	mouse := func(offer int) func(MouseMsg) Cmd {
+		return func(msg MouseMsg) Cmd {
+			click := msg.(MouseClickMsg).Mouse()
+			return func() Msg { return presentedTestKey{offer: offer, text: click.String()} }
+		}
+	}
+	r1.OnMouse, r2.OnMouse = mouse(1), mouse(2)
+	testQueuedPresentedInput(t, r1, r2, "\x1b[<0;4;2M", "left", true)
+}
+
+func testQueuedPresentedInput(t *testing.T, firstView, nextView View, raw, reported string, wantDraw bool) {
+	t.Helper()
+	seen := make(chan presentedTestKey, 2)
+	inFilter := make(chan struct{})
+	resume := make(chan struct{})
+	defer func() {
+		if resume != nil {
+			close(resume)
+		}
+	}()
+	var first = true
+	blocked := resume
+	input, tty, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = input.Close(); _ = tty.Close() })
+	out := &bytes.Buffer{}
+	model := presentedTestModel{reported: seen}
+	p := NewProgram(model, WithInput(input), WithOutput(out), WithPresentedInput(), WithFilter(func(_ Model, msg Msg) Msg {
+		if first {
+			first = false
+			close(inFilter)
+			<-blocked
+		}
+		return msg
+	}))
+	r := newCursedRenderer(out, nil, 20, 5)
+	r.presentedInput = p.presentedInput
+	p.renderer = r
+	r.render(firstView)
+	if _, err := r.flush(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.initInputReader(false); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		p.cancel()
+		_ = tty.Close()
+		p.waitForReadLoop()
+	})
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.eventLoop(model, make(chan Cmd, 4))
+		done <- err
+	}()
+
+	if _, err := io.WriteString(tty, raw); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-inFilter:
+	case <-time.After(time.Second):
+		t.Fatal("terminal input never reached the filter")
+	}
+	// The key case changes only binding identity, which cannot require terminal output.
+	before := out.Len()
+	r.render(nextView)
+	if drew, err := r.flush(false); err != nil || drew != wantDraw || !wantDraw && out.Len() != before {
+		t.Fatalf("unexpected terminal draw after changing the binding: drew=%v err=%v", drew, err)
+	}
+	close(resume)
+	resume = nil
+	assertPresentedTestKey(t, seen, presentedTestKey{offer: 1, text: reported})
+
+	// Update has submitted another view, but a pending view has no authority until it flushes.
+	if _, err := io.WriteString(tty, raw); err != nil {
+		t.Fatal(err)
+	}
+	assertPresentedTestKey(t, seen, presentedTestKey{offer: 2, text: reported})
+	p.Send(Quit())
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("program did not stop")
+	}
+}
+
+func TestPresentedInputNeverPublishesAFailedWrite(t *testing.T) {
+	for _, scenario := range []struct {
+		name string
+		err  error
+	}{
+		{name: "short write", err: nil},
+		{name: "failed write", err: io.ErrClosedPipe},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			p := NewProgram(presentedTestModel{}, WithPresentedInput())
+			w := &presentedTestWriter{}
+			r := newCursedRenderer(w, nil, 20, 5)
+			r.presentedInput = p.presentedInput
+			first := NewView("R1")
+			first.KeyBinding = NewKeyBinding(func(KeyPressMsg) Msg { return "R1" })
+			r.render(first)
+			if _, err := r.flush(false); err != nil {
+				t.Fatal(err)
+			}
+			before := p.presentedInput.Load()
+			w.duringWrite = func() {
+				if received := bindCapturedKey(p.presentedInput.Load(), KeyPressMsg(Key{Code: 'y'})); received != nil {
+					t.Errorf("an overlapping input acquired authority: %v", received)
+				}
+				if _, resolved := clickCapturedView(p.presentedInput.Load(), MouseClickMsg(Mouse{Button: MouseLeft})); resolved {
+					t.Error("an overlapping pointer press acquired a target")
+				}
+			}
+			w.partial = true
+			w.err = scenario.err
+			next := NewView("R2")
+			next.KeyBinding = NewKeyBinding(func(KeyPressMsg) Msg { return "R2" })
+			r.render(next)
+			want := scenario.err
+			if want == nil {
+				want = io.ErrShortWrite
+			}
+			if _, err := r.flush(false); !errors.Is(err, want) || p.presentedInput.Load() != nil {
+				t.Fatalf("failed frame published or lost its error: %v", err)
+			}
+			if actual := bindCapturedKey(before, KeyPressMsg(Key{Code: 'y'})); actual != "R1" {
+				t.Fatalf("immutable prior input changed meaning: %v", actual)
+			}
+		})
+	}
+}
+
+type presentedTestKey struct {
+	offer int
+	text  string
+}
+
+type presentedTestModel struct{ reported chan<- presentedTestKey }
+
+func (m presentedTestModel) Init() Cmd  { return nil }
+func (m presentedTestModel) View() View { return NewView("") }
+func (m presentedTestModel) Update(msg Msg) (Model, Cmd) {
+	if key, ok := msg.(presentedTestKey); ok {
+		m.reported <- key
+	}
+	return m, nil
+}
+
+func assertPresentedTestKey(t *testing.T, got <-chan presentedTestKey, want presentedTestKey) {
+	t.Helper()
+	select {
+	case actual := <-got:
+		if actual != want {
+			t.Fatalf("key = %+v, want %+v", actual, want)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("did not receive key %+v", want)
+	}
+}
+
+type presentedTestWriter struct {
+	duringWrite func()
+	partial     bool
+	err         error
+}
+
+func (w *presentedTestWriter) Write(p []byte) (int, error) {
+	if w.duringWrite != nil {
+		w.duringWrite()
+	}
+	if w.partial {
+		return len(p) / 2, w.err
+	}
+	return len(p), nil
+}

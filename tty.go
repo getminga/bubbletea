@@ -79,7 +79,11 @@ func (p *Program) initInputReader(cancel bool) error {
 	// raw mode.
 
 	var err error
-	p.cancelReader, err = uv.NewCancelReader(p.input)
+	if p.presentedInput != nil {
+		p.cancelReader, err = uv.NewCapturedCancelReader(p.input, p.presentedInput.Load)
+	} else {
+		p.cancelReader, err = uv.NewCancelReader(p.input)
+	}
 	if err != nil {
 		return fmt.Errorf("bubbletea: could not create cancelable reader: %w", err)
 	}
