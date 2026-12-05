@@ -11,8 +11,8 @@ import (
 
 func TestPresentedInputKeepsTheKeyViewFromInputAcquisition(t *testing.T) {
 	r1, r2 := NewView("Same visible request"), NewView("Same visible request")
-	r1.KeyBinding = NewKeyBinding(func(key KeyPressMsg) Msg { return presentedTestKey{offer: 1, text: key.String()} })
-	r2.KeyBinding = NewKeyBinding(func(key KeyPressMsg) Msg { return presentedTestKey{offer: 2, text: key.String()} })
+	r1.InputBinding = NewInputBinding(func(key KeyPressMsg) Msg { return presentedTestKey{offer: 1, text: key.String()} }, nil)
+	r2.InputBinding = NewInputBinding(func(key KeyPressMsg) Msg { return presentedTestKey{offer: 2, text: key.String()} }, nil)
 	testQueuedPresentedInput(t, r1, r2, "y", "y", false)
 }
 
@@ -26,6 +26,17 @@ func TestPresentedInputKeepsTheClickViewFromInputAcquisition(t *testing.T) {
 	}
 	r1.OnMouse, r2.OnMouse = mouse(1), mouse(2)
 	testQueuedPresentedInput(t, r1, r2, "\x1b[<0;4;2M", "left", true)
+}
+
+func TestPresentedInputKeepsThePasteViewFromInputAcquisition(t *testing.T) {
+	r1, r2 := NewView("Same menu"), NewView("Same menu")
+	r1.InputBinding = NewInputBinding(nil, func(paste PasteMsg) Msg {
+		return presentedTestKey{offer: 1, text: paste.Content}
+	})
+	r2.InputBinding = NewInputBinding(nil, func(paste PasteMsg) Msg {
+		return presentedTestKey{offer: 2, text: paste.Content}
+	})
+	testQueuedPresentedInput(t, r1, r2, "\x1b[200~y\u0301\x1b[201~", "y\u0301", false)
 }
 
 func testQueuedPresentedInput(t *testing.T, firstView, nextView View, raw, reported string, wantDraw bool) {
@@ -65,14 +76,17 @@ func testQueuedPresentedInput(t *testing.T, firstView, nextView View, raw, repor
 	if err := p.initInputReader(false); err != nil {
 		t.Fatal(err)
 	}
+	cmds := make(chan Cmd)
+	commandsDone := p.handleCommands(cmds)
 	t.Cleanup(func() {
 		p.cancel()
 		_ = tty.Close()
 		p.waitForReadLoop()
+		<-commandsDone
 	})
 	done := make(chan error, 1)
 	go func() {
-		_, err := p.eventLoop(model, make(chan Cmd, 4))
+		_, err := p.eventLoop(model, cmds)
 		done <- err
 	}()
 
@@ -99,7 +113,7 @@ func testQueuedPresentedInput(t *testing.T, firstView, nextView View, raw, repor
 		t.Fatal(err)
 	}
 	assertPresentedTestKey(t, seen, presentedTestKey{offer: 2, text: reported})
-	p.Send(Quit())
+	go p.Send(Quit())
 	select {
 	case err := <-done:
 		if err != nil {
@@ -124,14 +138,14 @@ func TestPresentedInputNeverPublishesAFailedWrite(t *testing.T) {
 			r := newCursedRenderer(w, nil, 20, 5)
 			r.presentedInput = p.presentedInput
 			first := NewView("R1")
-			first.KeyBinding = NewKeyBinding(func(KeyPressMsg) Msg { return "R1" })
+			first.InputBinding = NewInputBinding(func(KeyPressMsg) Msg { return "R1" }, nil)
 			r.render(first)
 			if _, err := r.flush(false); err != nil {
 				t.Fatal(err)
 			}
 			before := p.presentedInput.Load()
 			w.duringWrite = func() {
-				if received := bindCapturedKey(p.presentedInput.Load(), KeyPressMsg(Key{Code: 'y'})); received != nil {
+				if received := bindCapturedInput(p.presentedInput.Load(), KeyPressMsg(Key{Code: 'y'})); received != nil {
 					t.Errorf("an overlapping input acquired authority: %v", received)
 				}
 				if _, resolved := clickCapturedView(p.presentedInput.Load(), MouseClickMsg(Mouse{Button: MouseLeft})); resolved {
@@ -141,7 +155,7 @@ func TestPresentedInputNeverPublishesAFailedWrite(t *testing.T) {
 			w.partial = true
 			w.err = scenario.err
 			next := NewView("R2")
-			next.KeyBinding = NewKeyBinding(func(KeyPressMsg) Msg { return "R2" })
+			next.InputBinding = NewInputBinding(func(KeyPressMsg) Msg { return "R2" }, nil)
 			r.render(next)
 			want := scenario.err
 			if want == nil {
@@ -150,7 +164,7 @@ func TestPresentedInputNeverPublishesAFailedWrite(t *testing.T) {
 			if _, err := r.flush(false); !errors.Is(err, want) || p.presentedInput.Load() != nil {
 				t.Fatalf("failed frame published or lost its error: %v", err)
 			}
-			if actual := bindCapturedKey(before, KeyPressMsg(Key{Code: 'y'})); actual != "R1" {
+			if actual := bindCapturedInput(before, KeyPressMsg(Key{Code: 'y'})); actual != "R1" {
 				t.Fatalf("immutable prior input changed meaning: %v", actual)
 			}
 		})

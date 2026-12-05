@@ -125,8 +125,8 @@ type View struct {
 	//  ```
 	OnMouse func(msg MouseMsg) Cmd
 
-	// KeyBinding is optional typed input context for this view. WithPresentedInput captures it only after this view is successfully presented.
-	KeyBinding *KeyBinding
+	// InputBinding is optional typed input context for this view. WithPresentedInput captures it only after this view is successfully presented.
+	InputBinding *InputBinding
 
 	inputCapture     uv.InputCapture
 	inputDuringWrite uv.InputCapture
@@ -803,8 +803,11 @@ func (p *Program) eventLoop(model Model, cmds chan Cmd) (Model, error) {
 			if p.filter != nil {
 				msg = p.filter(model, msg)
 			}
-			if key, ok := msg.(KeyPressMsg); fromTerminal && ok {
-				msg = bindCapturedKey(captured.Capture, key)
+			if fromTerminal {
+				switch msg.(type) {
+				case KeyPressMsg, PasteMsg:
+					msg = bindCapturedInput(captured.Capture, msg)
+				}
 			}
 			if msg == nil {
 				continue

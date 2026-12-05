@@ -349,7 +349,7 @@ func (s *cursedRenderer) flush(closing bool) (bool, error) {
 	held.Max.Y = min(held.Max.Y, s.height)
 	if !s.starting && !closing && !s.pendingErase && s.lastView != nil && viewEquals(s.lastView, &view) && held == s.cellbuf.Bounds() {
 		// A binding-only change doesn't need a terminal write; the mouse geometry is unchanged.
-		if s.presentedInput != nil && s.lastView.KeyBinding != view.KeyBinding {
+		if s.presentedInput != nil && s.lastView.InputBinding != view.InputBinding {
 			view.OnMouse = s.lastView.OnMouse
 			s.publishInput(&view)
 		}
@@ -655,9 +655,9 @@ func (s *cursedRenderer) flush(closing bool) (bool, error) {
 	// If our updates flush buffer has content, write it to the output writer.
 	if buf.Len() > 0 {
 		if s.presentedInput != nil {
-			if !closing && s.lastView != nil && s.lastView.KeyBinding == view.KeyBinding && s.presentedInput.Load() != nil {
-				// Keys with unchanged context still work mid-write; the click geometry is unresolved.
-				view.inputDuringWrite.Value = view.KeyBinding
+			if !closing && s.lastView != nil && s.lastView.InputBinding == view.InputBinding && s.presentedInput.Load() != nil {
+				// Keyboard input keeps an unchanged context mid-write; the click geometry is unresolved.
+				view.inputDuringWrite.Value = view.InputBinding
 				s.presentedInput.Store(&view.inputDuringWrite)
 			} else {
 				s.clearPresentedInput()
