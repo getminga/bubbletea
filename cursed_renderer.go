@@ -682,6 +682,14 @@ func (s *cursedRenderer) flush(closing bool) (bool, error) {
 	return true, nil
 }
 
+// acceptsUnboundPaste checks the submitted view, even when it hasn't flushed yet. A raw paste must not enter a newly bound input path.
+func (s *cursedRenderer) acceptsUnboundPaste() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	binding := s.view.InputBinding
+	return binding == nil || binding.paste == nil
+}
+
 func (s *cursedRenderer) publishInput(view *View) {
 	s.lastView = view
 	if s.presentedInput != nil {

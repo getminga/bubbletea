@@ -806,7 +806,7 @@ func (p *Program) eventLoop(model Model, cmds chan Cmd) (Model, error) {
 			if fromTerminal {
 				switch msg.(type) {
 				case KeyPressMsg, PasteMsg:
-					msg = bindCapturedInput(captured.Capture, msg)
+					msg = p.bindCapturedInput(captured.Capture, msg)
 				}
 			}
 			if msg == nil {

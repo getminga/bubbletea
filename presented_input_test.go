@@ -39,6 +39,43 @@ func TestPresentedInputKeepsThePasteViewFromInputAcquisition(t *testing.T) {
 	testQueuedPresentedInput(t, r1, r2, "\x1b[200~y\u0301\x1b[201~", "y\u0301", false)
 }
 
+func TestPresentedInputDoesNotPromoteUnboundPasteToABoundView(t *testing.T) {
+	p := NewProgram(presentedTestModel{}, WithPresentedInput())
+	r := newCursedRenderer(io.Discard, nil, 20, 5)
+	r.presentedInput = p.presentedInput
+	p.renderer = r
+	r.render(NewView("Same visible text"))
+	if _, err := r.flush(false); err != nil {
+		t.Fatal(err)
+	}
+	old := p.presentedInput.Load()
+	paste := PasteMsg{Content: "ordinary text"}
+	if got := p.bindCapturedInput(old, paste); got != paste {
+		t.Fatalf("paste in an unchanged ordinary pane was lost: %v", got)
+	}
+
+	next := NewView("Same visible text")
+	next.InputBinding = NewInputBinding(nil, func(paste PasteMsg) Msg { return "bound: " + paste.Content })
+	r.render(next)
+	if got := p.bindCapturedInput(old, paste); got != nil {
+		t.Fatalf("raw paste reached a pending bound recipient: %v", got)
+	}
+	if _, err := r.flush(false); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.bindCapturedInput(old, paste); got != nil {
+		t.Fatalf("raw paste reached a presented bound recipient: %v", got)
+	}
+	if got := p.bindCapturedInput(p.presentedInput.Load(), paste); got != "bound: ordinary text" {
+		t.Fatalf("fresh bound paste didn't use the callback: %v", got)
+	}
+
+	r.render(NewView("Different ordinary view"))
+	if got := p.bindCapturedInput(old, paste); got != paste {
+		t.Fatalf("existing unbound paste routing changed: %v", got)
+	}
+}
+
 func testQueuedPresentedInput(t *testing.T, firstView, nextView View, raw, reported string, wantDraw bool) {
 	t.Helper()
 	seen := make(chan presentedTestKey, 2)
@@ -145,7 +182,7 @@ func TestPresentedInputNeverPublishesAFailedWrite(t *testing.T) {
 			}
 			before := p.presentedInput.Load()
 			w.duringWrite = func() {
-				if received := bindCapturedInput(p.presentedInput.Load(), KeyPressMsg(Key{Code: 'y'})); received != nil {
+				if received := p.bindCapturedInput(p.presentedInput.Load(), KeyPressMsg(Key{Code: 'y'})); received != nil {
 					t.Errorf("an overlapping input acquired authority: %v", received)
 				}
 				if _, resolved := clickCapturedView(p.presentedInput.Load(), MouseClickMsg(Mouse{Button: MouseLeft})); resolved {
@@ -164,7 +201,7 @@ func TestPresentedInputNeverPublishesAFailedWrite(t *testing.T) {
 			if _, err := r.flush(false); !errors.Is(err, want) || p.presentedInput.Load() != nil {
 				t.Fatalf("failed frame published or lost its error: %v", err)
 			}
-			if actual := bindCapturedInput(before, KeyPressMsg(Key{Code: 'y'})); actual != "R1" {
+			if actual := p.bindCapturedInput(before, KeyPressMsg(Key{Code: 'y'})); actual != "R1" {
 				t.Fatalf("immutable prior input changed meaning: %v", actual)
 			}
 		})

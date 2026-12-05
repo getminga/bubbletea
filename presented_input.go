@@ -20,14 +20,14 @@ func NewInputBinding(key func(KeyPressMsg) Msg, paste func(PasteMsg) Msg) *Input
 	return &InputBinding{key: key, paste: paste}
 }
 
-// WithPresentedInput captures View.InputBinding and View.OnMouse at acquisition, before decoding or dispatch. It uses those bindings for keys, clicks and bracketed paste, which belongs to the view where the paste started. Input with unresolved context is consumed. This protects process-local ordering, not the terminal emulator's display or input queue.
+// WithPresentedInput captures View.InputBinding and View.OnMouse at acquisition, before decoding or dispatch. A bracketed paste with a bound callback belongs to the view where the paste started. Unbound paste follows ordinary routing unless the current view has a paste binding; it cannot be promoted into a bound input. This protects process-local ordering, not the terminal emulator's display or input queue.
 func WithPresentedInput() ProgramOption {
 	return func(p *Program) {
 		p.presentedInput = new(atomic.Pointer[uv.InputCapture])
 	}
 }
 
-func bindCapturedInput(capture *uv.InputCapture, msg Msg) Msg {
+func (p *Program) bindCapturedInput(capture *uv.InputCapture, msg Msg) Msg {
 	if capture == nil {
 		return nil
 	}
@@ -38,16 +38,18 @@ func bindCapturedInput(capture *uv.InputCapture, msg Msg) Msg {
 	case *InputBinding:
 		binding = current
 	}
-	if binding != nil {
-		switch input := msg.(type) {
-		case KeyPressMsg:
-			if binding.key != nil {
-				return binding.key(input)
-			}
-		case PasteMsg:
-			if binding.paste != nil {
-				return binding.paste(input)
-			}
+	switch input := msg.(type) {
+	case KeyPressMsg:
+		if binding != nil && binding.key != nil {
+			return binding.key(input)
+		}
+	case PasteMsg:
+		if binding != nil && binding.paste != nil {
+			return binding.paste(input)
+		}
+		r, ok := p.renderer.(*cursedRenderer)
+		if ok && !r.acceptsUnboundPaste() {
+			return nil
 		}
 	}
 	return msg
