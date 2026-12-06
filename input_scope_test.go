@@ -5,6 +5,7 @@ import (
 	"io"
 	"reflect"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	uv "github.com/charmbracelet/ultraviolet"
@@ -39,7 +40,7 @@ var (
 )
 
 func normalizeScopeKey(msg Msg) Msg {
-	if msg == KeyPressMsg(scopeKey) {
+	if key, ok := msg.(KeyPressMsg); ok && key.Code == 'x' {
 		return MouseClickMsg(scopeClick)
 	}
 	return msg
@@ -165,6 +166,97 @@ func TestPresentedInputScopeRevokedDuringFilter(t *testing.T) {
 	capture := h.publish(view, true)
 	h.dispatch(capturedEvents(capture, scopeKey)...)
 	h.assertMessages([]Msg{KeyPressMsg(scopeKey)}, nil)
+}
+
+func TestPresentedInputScopeRevokedDuringMouseHandler(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newScopeTest(t, nil)
+		view := NewView("target")
+		view.InputScope = new(InputScope)
+		var handled, ran bool
+		view.OnMouse = func(MouseMsg) Cmd {
+			handled = true
+			view.InputScope.Revoke()
+			return func() Msg {
+				ran = true
+				return "unexpected mouse result"
+			}
+		}
+		capture := h.publish(view, true)
+		h.dispatch(capturedEvents(capture, scopeClick)...)
+		synctest.Wait()
+		h.assertMessages([]Msg{MouseClickMsg(scopeClick)}, nil)
+		if !handled || ran || len(h.p.msgs) != 0 {
+			t.Fatalf("handler=%v command=%v pending messages=%d", handled, ran, len(h.p.msgs))
+		}
+	})
+}
+
+func TestPresentedInputScopeCompositeMouseResults(t *testing.T) {
+	for _, composite := range []struct {
+		name string
+		msg  func(Cmd) Msg
+	}{
+		{"batch", func(child Cmd) Msg { return BatchMsg{child} }},
+		{"sequence", func(child Cmd) Msg { return sequenceMsg{child} }},
+		{"batch in sequence", func(child Cmd) Msg { return sequenceMsg{func() Msg { return BatchMsg{child} }} }},
+		{"sequence in batch", func(child Cmd) Msg { return BatchMsg{func() Msg { return sequenceMsg{child} }} }},
+	} {
+		for _, timing := range []string{"live", "before child return", "after child return"} {
+			t.Run(composite.name+"/"+timing, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					h := newScopeTest(t, nil)
+					a, b := NewView("same cells"), NewView("same cells")
+					a.InputScope, b.InputScope = new(InputScope), new(InputScope)
+					started, resume := make(chan struct{}), make(chan struct{})
+					a.OnMouse = func(MouseMsg) Cmd {
+						return func() Msg {
+							return composite.msg(func() Msg {
+								close(started)
+								<-resume
+								return "child result"
+							})
+						}
+					}
+					old := h.publish(a, true)
+					h.dispatch(capturedEvents(old, scopeClick)...)
+					h.assertMessages([]Msg{MouseClickMsg(scopeClick)}, []Msg{MouseClickMsg(scopeClick)})
+					synctest.Wait()
+					parent := <-h.p.msgs
+					h.dispatch(parent)
+					synctest.Wait()
+					select {
+					case <-started:
+					default:
+						close(resume)
+						t.Fatal("composite child did not start")
+					}
+					if len(h.filtered) != 1 || len(h.model.msgs) != 0 {
+						close(resume)
+						t.Fatal("composite did not expand through the dispatcher")
+					}
+					h.filtered = nil
+					if timing == "before child return" {
+						a.InputScope.Revoke()
+						h.publish(b, false)
+					}
+					close(resume)
+					synctest.Wait()
+					result := <-h.p.msgs
+					if timing == "after child return" {
+						a.InputScope.Revoke()
+						h.publish(b, false)
+					}
+					h.dispatch(result)
+					if timing == "live" {
+						h.assertMessages([]Msg{"child result"}, []Msg{"child result"})
+					} else {
+						h.assertMessages(nil, nil)
+					}
+				})
+			})
+		}
+	}
 }
 
 func TestPresentedInputScopeDropsMouseCommandResult(t *testing.T) {

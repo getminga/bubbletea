@@ -128,9 +128,9 @@ type View struct {
 	// InputBinding is optional typed input context for this view. WithPresentedInput captures it only after this view is successfully presented.
 	InputBinding *InputBinding
 
-	// InputScope is an optional, independent lifetime for input acquired with WithPresentedInput. Revoking it discards captured input and messages returned by captured OnMouse commands at dispatch. A nil scope preserves unscoped behavior. Use a revoked scope, not nil, to present a view that should not accept captured input.
+	// InputScope is an optional, independent lifetime for input acquired with WithPresentedInput. Revoking it discards captured input and messages returned by captured OnMouse commands, including nested Batch and Sequence results, at dispatch. A nil scope preserves unscoped behavior. Use a revoked scope, not nil, to present a view that should not accept captured input.
 	//
-	// Revocation does not cancel callbacks or commands already running. Callers must guard their own delayed side effects and any further commands or messages they schedule.
+	// Revocation does not cancel callbacks or commands already running. Callers must guard their own delayed side effects, messages they send directly, and commands they return from Model.Update.
 	InputScope *InputScope
 
 	inputCapture     presentedViewInput
@@ -876,13 +876,18 @@ func (p *Program) eventLoop(model Model, cmds chan Cmd) (Model, error) {
 				switch msg.(type) {
 				case MouseClickMsg, MouseReleaseMsg, MouseWheelMsg, MouseMotionMsg:
 					// Only actual mouse events hit-test against a view. Captured events must use the view known at acquisition, even after filtering or binding.
+					var cmd Cmd
 					if fromTerminal {
 						if input.view.OnMouse != nil {
-							if cmd := input.view.OnMouse(msg); cmd != nil {
-								go p.sendMouseResult(cmd, scope)
-							}
+							cmd = input.view.OnMouse(msg)
 						}
-					} else if cmd := p.renderer.onMouse(msg); cmd != nil {
+					} else {
+						cmd = p.renderer.onMouse(msg)
+					}
+					if scope.Revoked() {
+						continue
+					}
+					if cmd != nil {
 						go p.sendMouseResult(cmd, scope)
 					}
 				}
@@ -922,11 +927,11 @@ func (p *Program) eventLoop(model Model, cmds chan Cmd) (Model, error) {
 				p.executeQuery(ansi.RequestTermcap(string(msg)))
 
 			case BatchMsg:
-				go p.execBatchMsg(msg)
+				go p.execBatchMsg(msg, scope)
 				continue
 
 			case sequenceMsg:
-				go p.execSequenceMsg(msg)
+				go p.execSequenceMsg(msg, scope)
 				continue
 
 			case WindowSizeMsg:
@@ -949,6 +954,10 @@ func (p *Program) eventLoop(model Model, cmds chan Cmd) (Model, error) {
 
 			case ColorProfileMsg:
 				p.renderer.setColorProfile(msg.Profile)
+			}
+
+			if scope.Revoked() {
+				continue
 			}
 
 			var cmd Cmd
@@ -982,7 +991,7 @@ func (p *Program) wakeRenderer() {
 	}
 }
 
-func (p *Program) execSequenceMsg(msg sequenceMsg) {
+func (p *Program) execSequenceMsg(msg sequenceMsg, scope *InputScope) {
 	if !p.disableCatchPanics {
 		defer func() {
 			if r := recover(); r != nil {
@@ -993,22 +1002,25 @@ func (p *Program) execSequenceMsg(msg sequenceMsg) {
 
 	// Execute commands one at a time, in order.
 	for _, cmd := range msg {
+		if scope.Revoked() {
+			return
+		}
 		if cmd == nil {
 			continue
 		}
 		msg := cmd()
 		switch msg := msg.(type) {
 		case BatchMsg:
-			p.execBatchMsg(msg)
+			p.execBatchMsg(msg, scope)
 		case sequenceMsg:
-			p.execSequenceMsg(msg)
+			p.execSequenceMsg(msg, scope)
 		default:
-			p.Send(msg)
+			p.sendScopedInputResult(msg, scope)
 		}
 	}
 }
 
-func (p *Program) execBatchMsg(msg BatchMsg) {
+func (p *Program) execBatchMsg(msg BatchMsg, scope *InputScope) {
 	if !p.disableCatchPanics {
 		defer func() {
 			if r := recover(); r != nil {
@@ -1017,15 +1029,21 @@ func (p *Program) execBatchMsg(msg BatchMsg) {
 		}()
 	}
 
-	// Execute commands one at a time.
+	// Execute commands concurrently.
 	var wg sync.WaitGroup
 	for _, cmd := range msg {
+		if scope.Revoked() {
+			break
+		}
 		if cmd == nil {
 			continue
 		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if scope.Revoked() {
+				return
+			}
 
 			if !p.disableCatchPanics {
 				defer func() {
@@ -1038,11 +1056,11 @@ func (p *Program) execBatchMsg(msg BatchMsg) {
 			msg := cmd()
 			switch msg := msg.(type) {
 			case BatchMsg:
-				p.execBatchMsg(msg)
+				p.execBatchMsg(msg, scope)
 			case sequenceMsg:
-				p.execSequenceMsg(msg)
+				p.execSequenceMsg(msg, scope)
 			default:
-				p.Send(msg)
+				p.sendScopedInputResult(msg, scope)
 			}
 		}()
 	}

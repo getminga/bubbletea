@@ -101,14 +101,20 @@ func (p *Program) bindCapturedInput(input *presentedViewInput, msg Msg) Msg {
 	return msg
 }
 
-// scopedInputResult preserves the lifetime of a message returned asynchronously by a captured mouse handler.
+// scopedInputResult preserves the lifetime of a message returned asynchronously by a captured mouse handler or one of its composite commands.
 type scopedInputResult struct {
 	scope *InputScope
 	msg   Msg
 }
 
 func (p *Program) sendMouseResult(cmd Cmd, scope *InputScope) {
-	msg := cmd()
+	if scope.Revoked() {
+		return
+	}
+	p.sendScopedInputResult(cmd(), scope)
+}
+
+func (p *Program) sendScopedInputResult(msg Msg, scope *InputScope) {
 	if scope != nil {
 		msg = scopedInputResult{scope: scope, msg: msg}
 	}
