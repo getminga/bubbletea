@@ -6,6 +6,21 @@ import (
 	uv "github.com/charmbracelet/ultraviolet"
 )
 
+// InputScope is a revocable lifetime for presented terminal input. Its zero value is live. Share it by pointer and do not copy it after first use. Revocation is permanent; use a new scope to resume input.
+type InputScope struct {
+	revoked atomic.Bool
+}
+
+// Revoke revokes the scope and reports whether it was live. A nil scope is unscoped and cannot be revoked.
+func (s *InputScope) Revoke() bool {
+	return s != nil && !s.revoked.Swap(true)
+}
+
+// Revoked reports whether the scope has been revoked. A nil scope is never revoked.
+func (s *InputScope) Revoked() bool {
+	return s != nil && s.revoked.Load()
+}
+
 // InputBinding converts terminal keys and bracketed paste using the immutable context of the view that was presented at acquisition. Reuse a binding while its context is unchanged.
 type InputBinding struct {
 	key   func(KeyPressMsg) Msg
@@ -20,24 +35,55 @@ func NewInputBinding(key func(KeyPressMsg) Msg, paste func(PasteMsg) Msg) *Input
 	return &InputBinding{key: key, paste: paste}
 }
 
-// WithPresentedInput captures View.InputBinding and View.OnMouse at acquisition, before decoding or dispatch. A bracketed paste with a bound callback belongs to the view where the paste started. Unbound paste follows ordinary routing unless the current view has a paste binding; it cannot be promoted into a bound input. This protects process-local ordering, not the terminal emulator's display or input queue.
+// WithPresentedInput captures View.InputBinding, View.InputScope and View.OnMouse at acquisition, before decoding or dispatch. A bracketed paste belongs to the view where the paste started. Unbound paste follows ordinary routing unless the current view has a paste binding; it cannot be promoted into a bound input. This protects process-local ordering, not the terminal emulator's display or input queue.
 func WithPresentedInput() ProgramOption {
 	return func(p *Program) {
 		p.presentedInput = new(atomic.Pointer[uv.InputCapture])
 	}
 }
 
-func (p *Program) bindCapturedInput(capture *uv.InputCapture, msg Msg) Msg {
+// presentedViewInput is immutable after publication. A nil view means keyboard context is known but pointer geometry is not.
+type presentedViewInput struct {
+	uv.InputCapture
+	binding *InputBinding
+	scope   *InputScope
+	view    *View
+}
+
+func (c *presentedViewInput) capture(view *View, geometry bool) *uv.InputCapture {
+	c.binding = view.InputBinding
+	c.scope = view.InputScope
+	if geometry {
+		c.view = view
+	}
+	c.Value = c
+	return &c.InputCapture
+}
+
+func resolveCapturedInput(capture *uv.InputCapture) *presentedViewInput {
 	if capture == nil {
 		return nil
 	}
-	var binding *InputBinding
-	switch current := capture.Value.(type) {
-	case *View:
-		binding = current.InputBinding
-	case *InputBinding:
-		binding = current
+	input, _ := capture.Value.(*presentedViewInput)
+	return input
+}
+
+func (c *presentedViewInput) accepts(msg Msg) bool {
+	if c == nil || c.scope.Revoked() {
+		return false
 	}
+	switch msg.(type) {
+	case MouseClickMsg, MouseReleaseMsg, MouseWheelMsg, MouseMotionMsg:
+		return c.view != nil
+	}
+	return true
+}
+
+func (p *Program) bindCapturedInput(input *presentedViewInput, msg Msg) Msg {
+	if !input.accepts(msg) {
+		return nil
+	}
+	binding := input.binding
 	switch input := msg.(type) {
 	case KeyPressMsg:
 		if binding != nil && binding.key != nil {
@@ -55,18 +101,18 @@ func (p *Program) bindCapturedInput(capture *uv.InputCapture, msg Msg) Msg {
 	return msg
 }
 
-func clickCapturedView(capture *uv.InputCapture, click MouseClickMsg) (Cmd, bool) {
-	if capture == nil {
-		return nil, false
+// scopedInputResult preserves the lifetime of a message returned asynchronously by a captured mouse handler.
+type scopedInputResult struct {
+	scope *InputScope
+	msg   Msg
+}
+
+func (p *Program) sendMouseResult(cmd Cmd, scope *InputScope) {
+	msg := cmd()
+	if scope != nil {
+		msg = scopedInputResult{scope: scope, msg: msg}
 	}
-	view, ok := capture.Value.(*View)
-	if !ok {
-		return nil, false
-	}
-	if view.OnMouse == nil {
-		return nil, true
-	}
-	return view.OnMouse(click), true
+	p.Send(msg)
 }
 
 func (p *Program) stopAfterPresentationFailure(err error) bool {
