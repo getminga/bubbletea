@@ -26,3 +26,5 @@ require (
 	github.com/xo/terminfo v1.0.0 // indirect
 	golang.org/x/sync v0.22.0 // indirect
 )
+
+replace github.com/charmbracelet/ultraviolet => github.com/getminga/ultraviolet v0.0.0-20261206152648-8b21558c9df6

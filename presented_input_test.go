@@ -48,7 +48,7 @@ func TestPresentedInputDoesNotPromoteUnboundPasteToABoundView(t *testing.T) {
 	if _, err := r.flush(false); err != nil {
 		t.Fatal(err)
 	}
-	old := p.presentedInput.Load()
+	old := resolveCapturedInput(p.presentedInput.Load())
 	paste := PasteMsg{Content: "ordinary text"}
 	if got := p.bindCapturedInput(old, paste); got != paste {
 		t.Fatalf("paste in an unchanged ordinary pane was lost: %v", got)
@@ -66,7 +66,7 @@ func TestPresentedInputDoesNotPromoteUnboundPasteToABoundView(t *testing.T) {
 	if got := p.bindCapturedInput(old, paste); got != nil {
 		t.Fatalf("raw paste reached a presented bound recipient: %v", got)
 	}
-	if got := p.bindCapturedInput(p.presentedInput.Load(), paste); got != "bound: ordinary text" {
+	if got := p.bindCapturedInput(resolveCapturedInput(p.presentedInput.Load()), paste); got != "bound: ordinary text" {
 		t.Fatalf("fresh bound paste didn't use the callback: %v", got)
 	}
 
@@ -180,12 +180,13 @@ func TestPresentedInputNeverPublishesAFailedWrite(t *testing.T) {
 			if _, err := r.flush(false); err != nil {
 				t.Fatal(err)
 			}
-			before := p.presentedInput.Load()
+			before := resolveCapturedInput(p.presentedInput.Load())
 			w.duringWrite = func() {
-				if received := p.bindCapturedInput(p.presentedInput.Load(), KeyPressMsg(Key{Code: 'y'})); received != nil {
+				during := resolveCapturedInput(p.presentedInput.Load())
+				if received := p.bindCapturedInput(during, KeyPressMsg(Key{Code: 'y'})); received != nil {
 					t.Errorf("an overlapping input acquired authority: %v", received)
 				}
-				if _, resolved := clickCapturedView(p.presentedInput.Load(), MouseClickMsg(Mouse{Button: MouseLeft})); resolved {
+				if during.accepts(MouseClickMsg(Mouse{Button: MouseLeft})) {
 					t.Error("an overlapping pointer press acquired a target")
 				}
 			}

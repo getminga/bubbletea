@@ -348,9 +348,11 @@ func (s *cursedRenderer) flush(closing bool) (bool, error) {
 	held := frameArea
 	held.Max.Y = min(held.Max.Y, s.height)
 	if !s.starting && !closing && !s.pendingErase && s.lastView != nil && viewEquals(s.lastView, &view) && held == s.cellbuf.Bounds() {
-		// A binding-only change doesn't need a terminal write; the mouse geometry is unchanged.
-		if s.presentedInput != nil && s.lastView.InputBinding != view.InputBinding {
-			view.OnMouse = s.lastView.OnMouse
+		// Input context alone doesn't need a terminal write. Within a scope the mouse geometry is unchanged; a new scope also gets its own handler.
+		if s.presentedInput != nil && (s.lastView.InputBinding != view.InputBinding || s.lastView.InputScope != view.InputScope) {
+			if s.lastView.InputScope == view.InputScope {
+				view.OnMouse = s.lastView.OnMouse
+			}
 			s.publishInput(&view)
 		}
 		return false, nil
@@ -655,10 +657,9 @@ func (s *cursedRenderer) flush(closing bool) (bool, error) {
 	// If our updates flush buffer has content, write it to the output writer.
 	if buf.Len() > 0 {
 		if s.presentedInput != nil {
-			if !closing && s.lastView != nil && s.lastView.InputBinding == view.InputBinding && s.presentedInput.Load() != nil {
-				// Keyboard input keeps an unchanged context mid-write; the click geometry is unresolved.
-				view.inputDuringWrite.Value = view.InputBinding
-				s.presentedInput.Store(&view.inputDuringWrite)
+			if !closing && s.lastView != nil && s.lastView.InputBinding == view.InputBinding && s.lastView.InputScope == view.InputScope && s.presentedInput.Load() != nil {
+				// Keyboard input keeps an unchanged context mid-write; pointer geometry is unresolved.
+				s.presentedInput.Store(view.inputDuringWrite.capture(&view, false))
 			} else {
 				s.clearPresentedInput()
 			}
@@ -693,8 +694,7 @@ func (s *cursedRenderer) acceptsUnboundPaste() bool {
 func (s *cursedRenderer) publishInput(view *View) {
 	s.lastView = view
 	if s.presentedInput != nil {
-		view.inputCapture.Value = view
-		s.presentedInput.Store(&view.inputCapture)
+		s.presentedInput.Store(view.inputCapture.capture(view, true))
 	}
 }
 
